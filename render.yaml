@@ -1,0 +1,27 @@
+services:
+  - type: worker
+    name: binance-futures-bot
+    runtime: python
+    plan: starter
+    region: frankfurt
+    buildCommand: pip install -r requirements.txt
+    startCommand: python "Binanc bot для сервра.py"
+    disk:
+      name: bot-data
+      mountPath: /opt/render/project/src/data
+      sizeGB: 1
+    envVars:
+      - key: BINANCE_API_KEY
+        sync: false
+      - key: BINANCE_API_SECRET
+        sync: false
+      - key: BINANCE_FUTURES_URL
+        value: https://fapi.binance.com
+      - key: ROBOT_DATA_DIR
+        value: /opt/render/project/src/data
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TELEGRAM_REPORT_CHAT_ID
+        sync: false
+      - key: ROBOT_REPORT_TIMEZONE
+        value: Asia/Tashkent
