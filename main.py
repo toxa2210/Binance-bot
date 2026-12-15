@@ -403,18 +403,37 @@ def _request_json_once(
             payload = None
         if not response.ok:
             if isinstance(payload, dict):
-                raise ScannerError(f"Binance API {payload.get('code', response.status_code)}: {payload.get('msg', 'ошибка API')}")
-            response.raise_for_status()
+                raise ScannerError(
+                    f"Binance API HTTP {response.status_code}, "
+                    f"код {payload.get('code', 'не указан')}: "
+                    f"{payload.get('msg', 'ошибка API')}"
+                )
+            body_preview = (response.text or "").replace("\n", " ")[:300]
+            raise ScannerError(
+                f"Binance API HTTP {response.status_code}; "
+                f"ответ сервера: {body_preview or 'пустой ответ'}"
+            )
         if payload is None:
-            raise ScannerError("Binance вернул некорректный JSON")
+            raise ScannerError(
+                f"Binance вернул некорректный JSON (HTTP {response.status_code})"
+            )
         return payload
     except requests.RequestException as exc:
         details = str(exc).lower()
         if "name resolution" in details or "failed to resolve" in details or "getaddrinfo" in details:
-            raise ScannerError("Не удаётся разрешить адрес Binance. Проверьте DNS, интернет или VPN") from None
-        if "ssl" in details or "tls" in details or "connection reset" in details:
-            raise ScannerError("HTTPS-соединение с Binance сброшено сетью") from None
-        raise ScannerError(f"Сетевая ошибка: {exc.__class__.__name__}") from None
+            message = "Не удаётся разрешить DNS-имя Binance"
+        elif "ssl" in details or "tls" in details:
+            message = "Ошибка SSL/TLS при подключении к Binance"
+        elif "connection reset" in details:
+            message = "Соединение с Binance было сброшено"
+        elif isinstance(exc, requests.Timeout):
+            message = f"Тайм-аут запроса к Binance ({REQUEST_TIMEOUT_SECONDS} сек)"
+        else:
+            message = f"Сетевая ошибка {exc.__class__.__name__}"
+        # Не выводим URL подписанных запросов: в нём может находиться подпись.
+        if not signed:
+            message += f": {exc}"
+        raise ScannerError(message) from None
 
 
 def get_account_balance() -> tuple[Decimal, Decimal]:
@@ -1750,7 +1769,13 @@ def sync_server_time_offset() -> int:
         try:
             server_ms = int(request_json("/fapi/v1/time")["serverTime"])
         except Exception as exc:
-            log.debug("Замер времени Binance не удался: %s", exc.__class__.__name__)
+            log.warning(
+                "Проверка доступности Binance Futures API не прошла "
+                "(GET %s/fapi/v1/time): %s: %s",
+                FUTURES_BASE_URL,
+                exc.__class__.__name__,
+                str(exc),
+            )
             continue
         monotonic_end = time.monotonic()
         round_trip_seconds = monotonic_end - monotonic_start
