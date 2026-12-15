@@ -1,0 +1,8 @@
+# Add one USDT-M asset or symbol per line.
+# Examples: BTC, ETH, BTCUSDT
+APEUSDT
+STARUSDT
+KAITOUSDT
+USDCUSDT
+JSTUSDT
+TRXUSDT
