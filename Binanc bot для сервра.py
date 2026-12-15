@@ -12,6 +12,8 @@ import logging
 import math
 import os
 import time
+import json
+import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_DOWN
@@ -47,6 +49,7 @@ REVERSAL_SETUPS = ReversalSetupStore(DATA_DIR / "reversal-setups.sqlite3")
 FUTURES_BASE_URL = os.getenv("BINANCE_FUTURES_URL", "https://fapi.binance.com").strip().rstrip("/")
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_REPORT_CHAT_ID", "").strip()
+TELEGRAM_CONTROL_USER_ID = os.getenv("TELEGRAM_CONTROL_USER_ID", "").strip()
 BLACKLIST_FILE = Path(os.getenv("ROBOT_BLACKLIST_FILE", str(Path(__file__).with_name("blacklist.txt"))))
 API_KEY = os.getenv("BINANCE_API_KEY", "").strip()
 API_SECRET = os.getenv("BINANCE_API_SECRET", "").strip()
@@ -88,6 +91,9 @@ _SYMBOL_COOLDOWNS: dict[str, float] = {}
 _TRACKED_OPEN_SYMBOLS: set[str] | None = None
 _LAST_REPORT_CHECK = 0.0
 _PENDING_CLOSED_TRADES: dict[str, tuple[dict[str, Any], int]] = {}
+_TRADING_PAUSED = threading.Event()
+_TRADING_STATE_LOCK = threading.Lock()
+_TELEGRAM_CONTROL_THREAD: threading.Thread | None = None
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("binance_readonly_scanner")
@@ -452,14 +458,15 @@ def format_decimal(value: Decimal) -> str:
     return format(value.normalize(), "f")
 
 
-def send_telegram_text(text: str) -> bool:
-    if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
+def send_telegram_text(text: str, chat_id: str | int | None = None) -> bool:
+    target_chat_id = chat_id if chat_id is not None else TELEGRAM_CHAT_ID
+    if not TELEGRAM_TOKEN or not target_chat_id:
         log.warning("Telegram не настроен: событие осталось только в терминале")
         return False
     try:
         response = requests.post(
             f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage",
-            json={"chat_id": TELEGRAM_CHAT_ID, "text": text},
+            json={"chat_id": target_chat_id, "text": text},
             timeout=(TELEGRAM_CONNECT_TIMEOUT_SECONDS, TELEGRAM_READ_TIMEOUT_SECONDS),
         )
         response.raise_for_status()
@@ -474,6 +481,128 @@ def send_telegram_text(text: str) -> bool:
     except ValueError:
         log.error("Telegram вернул некорректный ответ")
     return False
+
+
+def handle_telegram_update(update: dict[str, Any]) -> None:
+    message = update.get("message")
+    if not isinstance(message, dict):
+        return
+    sender = message.get("from") or {}
+    chat = message.get("chat") or {}
+    user_id = sender.get("id")
+    chat_id = chat.get("id")
+    text = str(message.get("text") or "").strip()
+    if user_id is None or chat_id is None or not text.startswith("/"):
+        return
+
+    command = text.split(maxsplit=1)[0].split("@", 1)[0].lower()
+    if command == "/id":
+        send_telegram_text(f"Ваш Telegram user ID: {user_id}", chat_id)
+        return
+
+    if not TELEGRAM_CONTROL_USER_ID:
+        send_telegram_text("Управление не настроено. Добавьте TELEGRAM_CONTROL_USER_ID в .env.", chat_id)
+        return
+    if str(user_id) != TELEGRAM_CONTROL_USER_ID:
+        log.warning("Отклонена Telegram-команда от неавторизованного user ID")
+        return
+
+    if command in {"/help", "/commands"}:
+        send_telegram_text(
+            "Команды управления:\n"
+            "/status — состояние бота и позиции\n"
+            "/positions — открытые позиции\n"
+            "/pause или /stop — запретить новые входы\n"
+            "/resume или /start — разрешить новые входы",
+            chat_id,
+        )
+    elif command in {"/pause", "/stop"}:
+        with _TRADING_STATE_LOCK:
+            _TRADING_PAUSED.set()
+        send_telegram_text("⏸ Новые сделки приостановлены. Открытые позиции не закрываю.", chat_id)
+    elif command in {"/resume", "/start"}:
+        with _TRADING_STATE_LOCK:
+            _TRADING_PAUSED.clear()
+        send_telegram_text("▶️ Торговля возобновлена. Новые входы разрешены.", chat_id)
+    elif command == "/status":
+        status = "ПАУЗА: новые входы запрещены" if _TRADING_PAUSED.is_set() else "АКТИВЕН: новые входы разрешены"
+        try:
+            positions = get_open_positions()
+            status += f"\nОткрытых позиций: {len(positions)}/{MAX_OPEN_POSITIONS}"
+        except ScannerError:
+            status += "\nНе удалось получить список позиций с Binance."
+        status += f"\nСтратегия: {strategy_title()}\nRSI: {TIMEFRAME} ({RSI_PERIOD}, {RSI_BUY}/{RSI_SELL})"
+        send_telegram_text(status, chat_id)
+    elif command == "/positions":
+        try:
+            positions = get_open_positions()
+        except ScannerError as exc:
+            send_telegram_text(f"Не удалось загрузить позиции: {exc}", chat_id)
+            return
+        if not positions:
+            send_telegram_text("Открытых позиций нет.", chat_id)
+            return
+        lines = ["Открытые позиции:"]
+        for position in positions:
+            amount = Decimal(str(position.get("positionAmt", "0")))
+            direction = "LONG" if amount > 0 else "SHORT"
+            unrealized = Decimal(str(position.get("unRealizedProfit", "0")))
+            lines.append(
+                f"{position['symbol']} · {direction} · qty {abs(amount)} · "
+                f"вход {position.get('entryPrice', 'n/a')} · PnL {unrealized:+.2f} USDT"
+            )
+        send_telegram_text("\n".join(lines), chat_id)
+    else:
+        send_telegram_text("Неизвестная команда. Отправьте /help.", chat_id)
+
+
+def telegram_control_loop() -> None:
+    endpoint = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/getUpdates"
+    params: dict[str, Any] = {"timeout": 0, "offset": -1, "allowed_updates": json.dumps(["message"])}
+    try:
+        response = requests.get(endpoint, params=params, timeout=(TELEGRAM_CONNECT_TIMEOUT_SECONDS, 5))
+        payload = response.json()
+        updates = payload.get("result", []) if payload.get("ok") else []
+        if updates:
+            offset = max(int(update["update_id"]) for update in updates) + 1
+        else:
+            offset = 0
+    except (requests.RequestException, ValueError, TypeError, KeyError) as exc:
+        log.warning("Не удалось подготовить Telegram polling: %s", exc.__class__.__name__)
+        offset = 0
+
+    while True:
+        try:
+            response = requests.get(
+                endpoint,
+                params={"timeout": 25, "offset": offset, "allowed_updates": json.dumps(["message"])},
+                timeout=(TELEGRAM_CONNECT_TIMEOUT_SECONDS, 35),
+            )
+            response.raise_for_status()
+            payload = response.json()
+            if not payload.get("ok"):
+                raise ScannerError("Telegram getUpdates вернул ошибку")
+            for update in payload.get("result", []):
+                offset = max(offset, int(update.get("update_id", 0)) + 1)
+                handle_telegram_update(update)
+        except (requests.RequestException, ValueError, ScannerError, TypeError) as exc:
+            log.warning("Telegram control polling error: %s", exc.__class__.__name__)
+            time.sleep(3)
+
+
+def start_telegram_control() -> None:
+    global _TELEGRAM_CONTROL_THREAD
+    if not TELEGRAM_TOKEN:
+        log.warning("Telegram bot token отсутствует; удалённое управление отключено")
+        return
+    if _TELEGRAM_CONTROL_THREAD is not None and _TELEGRAM_CONTROL_THREAD.is_alive():
+        return
+    _TELEGRAM_CONTROL_THREAD = threading.Thread(
+        target=telegram_control_loop,
+        name="telegram-control",
+        daemon=True,
+    )
+    _TELEGRAM_CONTROL_THREAD.start()
 
 
 def format_fill_commission(fills: list[dict[str, Any]]) -> str | None:
@@ -744,6 +873,8 @@ def set_isolated_and_leverage(symbol: str) -> None:
 
 
 def submit_entry_and_brackets(signal: dict[str, Any]) -> dict[str, Any]:
+    if _TRADING_PAUSED.is_set():
+        raise ScannerError("Торговля приостановлена через Telegram")
     if not ENABLE_LIVE_TRADING:
         raise ScannerError("Live-сделки отключены; установите ROBOT_ENABLE_LIVE_TRADING=true только после явного подтверждения")
     if urlparse(FUTURES_BASE_URL).hostname != urlparse("https://fapi.binance.com").hostname:
@@ -768,15 +899,20 @@ def submit_entry_and_brackets(signal: dict[str, Any]) -> dict[str, Any]:
             f"notional={quantity * price}, minNotional={min_notional}"
         )
 
+    if _TRADING_PAUSED.is_set():
+        raise ScannerError("Торговля приостановлена через Telegram")
     set_isolated_and_leverage(symbol)
     entry_side = "BUY" if signal["signal"] == "BUY" else "SELL"
     opened_at_ms = int(time.time() * 1000)
-    entry_order = _request_json(
-        "POST",
-        "/fapi/v1/order",
-        {"symbol": symbol, "side": entry_side, "type": "MARKET", "quantity": format_decimal(quantity)},
-        signed=True,
-    )
+    with _TRADING_STATE_LOCK:
+        if _TRADING_PAUSED.is_set():
+            raise ScannerError("Торговля приостановлена через Telegram")
+        entry_order = _request_json(
+            "POST",
+            "/fapi/v1/order",
+            {"symbol": symbol, "side": entry_side, "type": "MARKET", "quantity": format_decimal(quantity)},
+            signed=True,
+        )
     log.info("Входной market-ордер отправлен: %s %s qty=%s leverage=%dx", symbol, entry_side, quantity, LEVERAGE)
 
     entry_order_id = entry_order.get("orderId") if isinstance(entry_order, dict) else None
@@ -924,6 +1060,10 @@ def run_cycle() -> bool:
     else:
         existing_positions = []
         open_symbols = set()
+
+    if _TRADING_PAUSED.is_set():
+        log.info("Telegram-пауза активна; новые входы не сканирую")
+        return False
 
     results = scan_once(
         stop_on_first_signal=ENABLE_LIVE_TRADING,
@@ -1559,6 +1699,8 @@ def main() -> int:
     if ENABLE_LIVE_TRADING:
         offset_ms = sync_server_time_offset()
         log.info("Синхронизация времени Binance выполнена: смещение %+.0f мс", offset_ms)
+
+    start_telegram_control()
 
     mode = "LIVE trading enabled" if ENABLE_LIVE_TRADING else "read-only scanner"
     log.info(
